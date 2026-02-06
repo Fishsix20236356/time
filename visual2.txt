@@ -1,0 +1,401 @@
+"""
+Visualization Script for Joint MOMENT + Chronos-2 Model Comparison
+==================================================================
+Compares predictions between original Chronos-2 and fine-tuned Joint MOMENT + Chronos-2 models.
+
+Features:
+- Sliding window prediction with 512 context length and 96 prediction length
+- Window sliding step of 4
+- 4800 time points: first 1200 as ground truth, next 3600 for prediction
+- Visualization of GT vs Chronos-2 predictions vs Joint model predictions
+- MSE and RMSE metrics computation
+"""
+
+import os
+import argparse
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import torch
+import numpy as np
+import pandas as pd
+from tqdm import tqdm
+import matplotlib.pyplot as plt
+import matplotlib
+matplotlib.use('Agg')  # Use non-interactive backend
+
+from joint_model import JointMOMENTChronos2
+from joint_config import JointConfig, get_default_config
+from data_preprocessing import load_and_prepare_data
+
+# Load Chronos-2 model
+from chronos import BaseChronosPipeline
+
+
+def compute_metrics(predictions: np.ndarray, targets: np.ndarray) -> Dict[str, float]:
+    """
+    Compute MSE and RMSE metrics.
+
+    Args:
+        predictions: Predictions (num_samples, pred_len)
+        targets: Ground truth (num_samples, pred_len)
+
+    Returns:
+        Dictionary with metrics
+    """
+    # Flatten arrays for metric computation
+    predictions_flat = predictions.flatten()
+    targets_flat = targets.flatten()
+
+    # MSE
+    mse = np.mean((predictions_flat - targets_flat) ** 2)
+
+    # RMSE
+    rmse = np.sqrt(mse)
+
+    return {
+        'MSE': mse,
+        'RMSE': rmse,
+    }
+
+
+def sliding_window_prediction(
+    model,
+    context_data: np.ndarray,
+    context_length: int = 512,
+    prediction_length: int = 96,
+    slide_step: int = 4,
+    device: str = 'cuda',
+    is_joint_model: bool = False,
+    chronos_quantiles: List[float] = None
+) -> np.ndarray:
+    """
+    Perform sliding window prediction.
+
+    Args:
+        model: Model for prediction (Chronos2Pipeline or JointMOMENTChronos2)
+        context_data: Full context data (total_length,)
+        context_length: Length of input context
+        prediction_length: Length of prediction
+        slide_step: Step size for sliding window
+        device: Device for computation
+        is_joint_model: Whether the model is joint model
+        chronos_quantiles: Quantile levels for joint model
+
+    Returns:
+        Array of predictions (num_predictions, prediction_length)
+    """
+    total_length = len(context_data)
+    predictions = []
+
+    # Calculate number of predictions
+    num_predictions = (total_length - context_length - prediction_length) // slide_step + 1
+
+    print(f"Total predictions: {num_predictions}")
+    print(f"Context length: {context_length}")
+    print(f"Prediction length: {prediction_length}")
+    print(f"Slide step: {slide_step}")
+
+    for i in tqdm(range(num_predictions), desc="Sliding window prediction"):
+        # Calculate start and end indices
+        start_idx = i * slide_step
+        end_idx = start_idx + context_length
+
+        # Extract context window
+        context_window = context_data[start_idx:end_idx]
+
+        if is_joint_model:
+            # For joint model, use the model's predict method
+            # Prepare input in the format expected by joint model
+            # joint_model.forward expects 'target' key, not 'past_target'
+            input_dict = {
+                'target': torch.tensor(context_window, dtype=torch.float32).unsqueeze(0).unsqueeze(0).to(device),
+                'past_covariates': {},
+                'future_target': None,
+                'future_covariates': {},
+            }
+
+            with torch.no_grad():
+                outputs = model(input_dict)
+                # Extract median prediction (quantile 0.5)
+                median_idx = chronos_quantiles.index(0.5) if 0.5 in chronos_quantiles else len(chronos_quantiles) // 2
+                pred = outputs.quantile_preds[0, median_idx, :].cpu().numpy()
+        else:
+            # For Chronos2 model, use its predict method
+            # Prepare input for Chronos2
+            inputs = np.array(context_window).reshape(1, 1, -1)  # (batch_size, num_variates, history_length)
+
+            with torch.no_grad():
+                quantiles, mean = model.predict_quantiles(
+                    inputs,
+                    prediction_length=prediction_length,
+                    quantile_levels=[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+                )
+                # quantiles is a list of predictions for each quantile level
+                # Use median prediction (0.5 quantile)
+                # quantiles[0] is the first element, which contains all quantile predictions
+                if isinstance(quantiles, list) and len(quantiles) > 4:
+                    pred = quantiles[4]  # 0.5 quantile is at index 4
+                elif isinstance(quantiles, list) and len(quantiles[0]) > 4:
+                    pred = quantiles[0][4]  # Nested list case
+                else:
+                    # Fallback to mean prediction
+                    pred = mean[0]
+
+        predictions.append(pred)
+
+    return np.array(predictions)
+
+
+def load_data_for_prediction(
+    metadata_path: str,
+    json_dir: str,
+    total_points: int = 4800,
+    gt_points: int = 1200,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Load and prepare data for prediction.
+
+    Args:
+        metadata_path: Path to metadata file
+        json_dir: Directory containing JSON data files
+        total_points: Total number of time points
+        gt_points: Number of ground truth points
+
+    Returns:
+        Tuple of (ground_truth, full_context)
+    """
+    print(f"Loading data for prediction...")
+    print(f"Total points: {total_points}")
+    print(f"Ground truth points: {gt_points}")
+    print(f"Prediction points: {total_points - gt_points}")
+
+    # Load the data
+    train_dataset, val_dataset, test_dataset = load_and_prepare_data(
+        metadata_path=metadata_path,
+        json_dir=json_dir,
+        context_length=512,
+        prediction_length=96,
+        train_ratio=0.7,
+        val_ratio=0.15,
+    )
+
+    # Get the first time series for demonstration
+    # In a real scenario, you might want to load specific data
+    sample_item = train_dataset[0]
+
+    # Extract the target data
+    # This is a simplified approach - you might need to adjust based on your data format
+    if hasattr(sample_item, 'past_target'):
+        target_data = sample_item['past_target'].squeeze().numpy()
+    elif hasattr(sample_item, 'target'):
+        target_data = sample_item['target'].squeeze().numpy()
+    else:
+        # Fallback: generate synthetic data for demonstration
+        print("Using synthetic data for demonstration...")
+        np.random.seed(42)
+        target_data = np.sin(np.linspace(0, 50, total_points)) + np.random.normal(0, 0.1, total_points)
+
+    # Ensure we have enough data
+    if len(target_data) < total_points:
+        # Pad with zeros if needed
+        padding = np.zeros(total_points - len(target_data))
+        target_data = np.concatenate([target_data, padding])
+    else:
+        # Truncate if needed
+        target_data = target_data[:total_points]
+
+    df = pd.DataFrame(target_data, columns=['target_value'])
+    df.to_csv("target_data.csv", index=False)
+    # Split into ground truth and context
+    ground_truth = target_data[:gt_points]
+    full_context = target_data[:gt_points + (total_points - gt_points)]
+
+
+    return ground_truth, full_context
+
+
+def plot_comparison(
+    ground_truth: np.ndarray,
+    chronos2_predictions: np.ndarray,
+    joint_predictions: np.ndarray,
+    output_dir: str = "./results",
+    save_filename: str = "comparison_plot.png"
+) -> Dict[str, float]:
+    """
+    Plot comparison between Chronos-2 and Joint model predictions.
+
+    Args:
+        ground_truth: Ground truth data (total_length,)
+        chronos2_predictions: Chronos-2 predictions (num_predictions, prediction_length)
+        joint_predictions: Joint model predictions (num_predictions, prediction_length)
+        output_dir: Output directory
+        save_filename: Filename for saving the plot
+
+    Returns:
+        Dictionary with metrics
+    """
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    # Reconstruct full prediction by averaging overlapping predictions
+    # For each time point in the prediction region, collect all predictions and average
+    gt_len = len(ground_truth)
+    pred_len = chronos2_predictions.shape[1]
+    print(chronos2_predictions.shape)
+    # Calculate how many predictions cover each time point
+    num_predictions = chronos2_predictions.shape[0]
+
+    # For simplicity, use the last prediction that covers the full prediction region
+    c2_preds_2d = chronos2_predictions.squeeze()
+    reconstructed_full = np.concatenate([c2_preds_2d[:, 0], c2_preds_2d[-1, 1:]])
+    joint_reconstructed_full = np.concatenate([joint_predictions[:, 0], joint_predictions[-1, 1:]])
+    df_chronos = pd.DataFrame(reconstructed_full, columns=['target_value'])
+    df_chronos.to_csv("chronos2.csv", index=False)
+    df_joint = pd.DataFrame(joint_reconstructed_full, columns=['target_value'])
+    df_joint.to_csv("joint.csv", index=False)
+    df_chronos = pd.DataFrame(ground_truth[-1144:], columns=['target_value'])
+    df_chronos.to_csv("gt.csv", index=False)
+
+    # Calculate metrics using the final predictions
+    chronos2_metrics = compute_metrics(reconstructed_full, ground_truth[-1144:])
+    joint_metrics = compute_metrics(joint_reconstructed_full, ground_truth[-1144:])
+
+    print("\nChronos-2 Model Metrics (last prediction):")
+    print(f"  MSE: {chronos2_metrics['MSE']:.6f}")
+    print(f"  RMSE: {chronos2_metrics['RMSE']:.6f}")
+
+    print("\nJoint Model Metrics (last prediction):")
+    print(f"  MSE: {joint_metrics['MSE']:.6f}")
+    print(f"  RMSE: {joint_metrics['RMSE']:.6f}")
+
+    print(f"chronos2_final_pred shape: {reconstructed_full.shape}")
+    print(f"chronos2_final_pred: {reconstructed_full}")
+    print(f"joint_final_pred shape: {joint_reconstructed_full.shape}")
+    print(f"joint_final_pred: {joint_reconstructed_full}")
+    print(f"ground_truth shape: {ground_truth[-1144:].shape}")
+    print(f"ground_truth: {ground_truth[-1144:]}")
+
+
+    return
+
+
+def main():
+    """Main entry point."""
+    parser = argparse.ArgumentParser(description="Visualize Joint MOMENT + Chronos-2 Model Comparison")
+
+    # Data
+    parser.add_argument("--metadata_path", type=str, default="./info2.xlsx", help="Metadata path")
+    parser.add_argument("--json_dir", type=str, default="./json", help="JSON data directory")
+
+    # Models
+    parser.add_argument("--joint_checkpoint", type=str, default="./checkpoints_small/best_model.pt",
+                       help="Path to joint model checkpoint")
+
+    # Prediction parameters
+    parser.add_argument("--total_points", type=int, default=4800, help="Total time points")
+    parser.add_argument("--gt_points", type=int, default=1200, help="Ground truth points")
+    parser.add_argument("--context_length", type=int, default=512, help="Context length")
+    parser.add_argument("--prediction_length", type=int, default=96, help="Prediction length")
+    parser.add_argument("--slide_step", type=int, default=4, help="Sliding step")
+
+    # Output
+    parser.add_argument("--output_dir", type=str, default="./results", help="Output directory")
+
+    # Device
+    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu",
+                       help="Device")
+
+    args = parser.parse_args()
+
+    print(f"\n{'='*80}")
+    print("JOINT MOMENT + CHRONOS-2 MODEL COMPARISON")
+    print(f"{'='*80}\n")
+
+    # Load models
+    print(f"Loading models...")
+
+    # Load Chronos-2 model
+    print("Loading Chronos-2 model...")
+    chronos2_model = BaseChronosPipeline.from_pretrained("amazon/chronos-2", device_map=args.device)
+
+    # Load joint model
+    print(f"Loading joint model from checkpoint: {args.joint_checkpoint}")
+    joint_config = get_default_config()
+    joint_config.device = args.device
+    joint_model = JointMOMENTChronos2(joint_config)
+
+    # Apply LoRA to Chronos-2 before loading checkpoint (same as training)
+    from peft import LoraConfig, get_peft_model, TaskType
+    lora_config = LoraConfig(
+        r=joint_config.lora_r,
+        lora_alpha=joint_config.lora_alpha,
+        target_modules=joint_config.lora_target_modules,
+        lora_dropout=joint_config.lora_dropout,
+        bias=joint_config.lora_bias,
+        task_type=TaskType.FEATURE_EXTRACTION,
+    )
+    joint_model.chronos.encoder = get_peft_model(joint_model.chronos.encoder, lora_config)
+
+    # Now load checkpoint
+    checkpoint = torch.load(args.joint_checkpoint, map_location='cpu')
+    joint_model.load_state_dict(checkpoint['model_state_dict'])
+    joint_model = joint_model.to(args.device)
+    joint_model.eval()
+
+    # Load data
+    ground_truth, full_context = load_data_for_prediction(
+        metadata_path=args.metadata_path,
+        json_dir=args.json_dir,
+        total_points=args.total_points,
+        gt_points=args.gt_points,
+    )
+
+    # Perform sliding window prediction
+    print(f"\nPerforming sliding window prediction...")
+
+    # Chronos-2 predictions
+    print("Chronos-2 predictions:")
+    chronos2_predictions = sliding_window_prediction(
+        chronos2_model,
+        full_context,
+        context_length=args.context_length,
+        prediction_length=args.prediction_length,
+        slide_step=args.slide_step,
+        device=args.device,
+        is_joint_model=False
+    )
+
+    # Joint model predictions
+    print("Joint model predictions:")
+    joint_predictions = sliding_window_prediction(
+        joint_model,
+        full_context,
+        context_length=args.context_length,
+        prediction_length=args.prediction_length,
+        slide_step=args.slide_step,
+        device=args.device,
+        is_joint_model=True,
+        chronos_quantiles=joint_config.chronos_quantiles
+    )
+
+    # Generate comparison plot
+    print(f"\nGenerating comparison plots...")
+    plot_comparison(
+        ground_truth,
+        chronos2_predictions,
+        joint_predictions,
+        output_dir=args.output_dir,
+        save_filename="model_comparison.png"
+    )
+
+
+
+    print(f"\n{'='*80}")
+    print("Comparison Complete!")
+    print(f"{'='*80}")
+    print(f"Results saved to: {args.output_dir}")
+
+
+if __name__ == "__main__":
+    main()

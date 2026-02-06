@@ -1,0 +1,9 @@
+python visual.py \
+    --json_path ./json/ztbf178d4fbd091d783.json \
+    --joint_checkpoint ./checkpoints_small/best_model.pt \
+    --output_dir ./results
+
+export HF_ENDPOINT="https://hf-mirror.com"
+python draw_rolling.py
+
+python train_joint.py

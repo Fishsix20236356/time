@@ -1,0 +1,35 @@
+================================================================================
+JOINT TRAINING CONFIGURATION SUMMARY
+================================================================================
+
+Data:
+  Context length: 512
+  Prediction length: 96
+  Batch size: 8
+
+MOMENT:
+  Checkpoint: AutonLab/MOMENT-1-large
+  Hidden dim: 768
+  Unfreeze last 2 blocks
+
+Chronos-2:
+  Hidden dim: 512
+  Num layers: 6
+  Num quantiles: 19
+  Use arcsinh: True
+  Use REG token: True
+
+Bridge:
+  MOMENT dim → Chronos dim: 768 → 512
+  Future patches: 12
+
+LoRA:
+  Rank: 8
+  Alpha: 32
+  Target modules: q, k, v, o
+
+Training:
+  Epochs: 50
+  Learning rate: 0.0001
+  Mixed precision: True
+  Device: cuda

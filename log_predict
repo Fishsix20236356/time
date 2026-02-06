@@ -1,0 +1,15 @@
+================================================================================
+EVALUATION SUMMARY  batch size 96 100变量
+================================================================================
+
+Data Statistics:
+  GT Context Length:    1200
+  Prediction Length:    3600
+  GT Range:             [1420.62, 1800.88]
+  Prediction Range:     [1504.25, 1517.91]
+
+Performance Metrics:
+  MSE:   326.5222
+  RMSE:  18.0699
+  MAE:   11.9378
+  MAPE:  0.79%
